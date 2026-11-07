@@ -28,17 +28,43 @@ bool isWall(std::size_t edge) {
     return edge != 1 && edge != 7; // edge23: inlet; edge89: outlet.
 }
 
-std::vector<double> layerDistances() {
-    const int count = findNlayers(first_height, growth_ratio,
-                                 target_thickness, max_height);
+std::vector<double> layerDistances(double first, double growth, double target, double maximum) {
+    if (!std::isfinite(first) || !std::isfinite(growth) || !std::isfinite(target)
+        || !std::isfinite(maximum) || first <= 0 || growth < 1 || target <= 0 || maximum < first) {
+        throw std::runtime_error("Invalid layer parameters");
+    }
+    const int count = findNlayers(first, growth, target, maximum);
     std::vector<double> distances(1, 0.0);
-    double height = first_height;
+    double height = first;
     for (int j = 0; j < count; ++j) {
-        height = std::min(height, max_height);
+        height = std::min(height, maximum);
         distances.push_back(distances.back() + height);
-        height *= growth_ratio;
+        height *= growth;
     }
     return distances;
+}
+
+// Insert the opening's exact normal stations into the adjacent wall's tangent
+// distribution. The remaining wall length uses approximately tangential_size.
+std::vector<double> wallStations(double length, bool opening_start, bool opening_end,
+                                 const std::vector<double>& opening_distances) {
+    if (!std::isfinite(tangential_size) || tangential_size <= 0) {
+        throw std::runtime_error("Invalid tangential_size");
+    }
+    const double start = opening_start ? opening_distances.back() : 0.0;
+    const double end = length - (opening_end ? opening_distances.back() : 0.0);
+    if (end <= start) throw std::runtime_error("Opening layers exceed available wall length");
+    std::vector<double> stations = opening_start ? opening_distances : std::vector<double>{0.0};
+    const int middle_cells = std::max(1, static_cast<int>(std::ceil((end - start) / tangential_size)));
+    for (int i = 1; i <= middle_cells; ++i) {
+        stations.push_back(start + (end - start) * i / middle_cells);
+    }
+    if (opening_end) {
+        for (int j = static_cast<int>(opening_distances.size()) - 2; j >= 0; --j) {
+            stations.push_back(length - opening_distances[j]);
+        }
+    }
+    return stations;
 }
 
 // Mapping provides the four discrete boundaries. Straight-line intersection
@@ -85,7 +111,8 @@ void checkBlock(const RectRegion& block) {
 }
 
 void writeTecplot(const std::vector<RectRegion>& blocks,
-                  const std::string& filename, const std::vector<double>& distances) {
+                  const std::string& filename, const std::vector<double>& distances,
+                  const std::vector<double>& opening_distances) {
     std::ofstream out(filename.c_str());
     if (!out) throw std::runtime_error("Cannot open " + filename);
     out << std::setprecision(17);
@@ -95,7 +122,11 @@ void writeTecplot(const std::vector<RectRegion>& blocks,
         << "DATASETAUXDATA GrowthRatio = \"" << growth_ratio << "\"\n"
         << "DATASETAUXDATA NormalLayers = \"" << distances.size() - 1 << "\"\n"
         << "DATASETAUXDATA ActualThickness = \"" << distances.back() << "\"\n"
-        << "DATASETAUXDATA OpeningLayers = \"" << opening_layers << "\"\n";
+        << "DATASETAUXDATA OpeningFirstLayerHeight = \"" << opening_first_height << "\"\n"
+        << "DATASETAUXDATA OpeningGrowthRatio = \"" << opening_growth_ratio << "\"\n"
+        << "DATASETAUXDATA OpeningTargetThickness = \"" << opening_target_thickness << "\"\n"
+        << "DATASETAUXDATA OpeningLayers = \"" << opening_distances.size() - 1 << "\"\n"
+        << "DATASETAUXDATA OpeningActualThickness = \"" << opening_distances.back() << "\"\n";
     for (const auto& block : blocks) {
         out << "ZONE T=\"" << block.m_name << "\", I=" << block.m_M + 1
             << ", J=" << block.m_N + 1 << ", DATAPACKING=POINT\n";
@@ -362,7 +393,10 @@ void definePhysicalBoundaries(MeshRegions& mesh) {
 } // namespace
 
 void generateBoundaryMesh() {
-    const auto distances = layerDistances();
+    const auto distances = layerDistances(first_height, growth_ratio, target_thickness, max_height);
+    const auto opening_distances = layerDistances(opening_first_height, opening_growth_ratio,
+                                                 opening_target_thickness, opening_target_thickness);
+    const int opening_layers = static_cast<int>(opening_distances.size()) - 1;
     const int n = static_cast<int>(distances.size()) - 1;
     const double thickness = distances.back();
     const std::size_t count = lshape::corners.size();
@@ -397,7 +431,8 @@ void generateBoundaryMesh() {
         const double trim1 = corner_types[end] == 1 ? thickness : 0.0;
         const double length = lengths[edge] - trim0 - trim1;
         if (length <= 0) throw std::runtime_error("Corner patches overlap on wall");
-        const int m = std::max(1, static_cast<int>(std::ceil(length / tangential_size)));
+        const auto stations = wallStations(length, !isWall(prev), !isWall(end), opening_distances);
+        const int m = static_cast<int>(stations.size()) - 1;
         const Point start = add(lshape::corners[edge], scale(tangents[edge], trim0));
         // At a 270-degree corner the interface is the 45-degree bisector.
         // Its distance from each wall is d, so the vector is n_prev+n_next
@@ -405,7 +440,7 @@ void generateBoundaryMesh() {
         const Point shift0 = corner_types[edge] == -1 ? normals[prev] : Point{{0, 0}};
         const Point shift1 = corner_types[end] == -1 ? normals[end] : Point{{0, 0}};
         auto point = [&](int i, int j) {
-            Point p = add(start, scale(tangents[edge], length * i / m));
+            Point p = add(start, scale(tangents[edge], stations[i]));
             p = add(p, scale(normals[edge], distances[j]));
             if (i == 0) p = add(p, scale(shift0, distances[j]));
             if (i == m) p = add(p, scale(shift1, distances[j]));
@@ -416,7 +451,7 @@ void generateBoundaryMesh() {
         blocks.push_back(makeBlock(name, m, n, point));
         wall_blocks[edge] = static_cast<int>(blocks.size()) - 1;
         std::cout << name << ": " << m << " x " << n
-                  << ", wall spacing = " << length / m << " m\n";
+                  << ", average wall spacing = " << length / m << " m\n";
     }
     for (std::size_t corner = 0; corner < count; ++corner) {
         if (corner_types[corner] != 1) continue;
@@ -431,9 +466,9 @@ void generateBoundaryMesh() {
     }
 
     // Fill the clear opening between the two existing wall layers. Follow
-    // their exact tangential stations on both sides to avoid hanging nodes.
-    // The three columns use tangential_size spacing into the domain;
-    // the wall-normal geometric progression is not applied at an opening.
+    // their exact graded tangential stations on both sides. Both sides use the
+    // independent opening_distances, so every opening-normal layer is uniform
+    // across the aperture and the wall interfaces are conforming.
     for (std::size_t edge = 0; edge < count; ++edge) {
         if (isWall(edge)) continue;
         const auto& lower = blocks.at(wall_blocks[(edge + count - 1) % count]);
@@ -459,7 +494,7 @@ void generateBoundaryMesh() {
         const auto opening = makeBlock(name, m, opening_layers, point);
         blocks.push_back(opening);
         std::cout << name << ": " << m << " x " << opening_layers
-                  << " ordinary cells; clear-opening spacing = "
+                  << " boundary-layer cells; clear-opening spacing = "
                   << clear_height / m << " m\n";
     }
 
@@ -472,7 +507,7 @@ void generateBoundaryMesh() {
     combined.rebuildEdgesIndex();
     combined.m_name = "lshape_boundary_layer";
     combined.CheckMesh();
-    writeTecplot(blocks, "lshape_boundary_layer.dat", distances);
+    writeTecplot(blocks, "lshape_boundary_layer.dat", distances, opening_distances);
     std::cout << std::setprecision(10)
               << "Normal layers: " << n << "; growth ratio: " << growth_ratio
               << "; layer heights (m):";
@@ -480,6 +515,12 @@ void generateBoundaryMesh() {
     std::cout << "\nActual thickness: " << thickness << " m\n"
               << "Blocks: " << blocks.size() << "; merged nodes: " << combined.m_pts.size()
               << "; quadrilateral cells: " << combined.m_cells.size() << '\n';
+    std::cout << "Opening layers: " << opening_layers << "; growth ratio: "
+              << opening_growth_ratio << "; layer heights (m):";
+    for (int j = 1; j <= opening_layers; ++j) {
+        std::cout << ' ' << opening_distances[j] - opening_distances[j - 1];
+    }
+    std::cout << "\nOpening actual thickness: " << opening_distances.back() << " m\n";
 
     writeBoundaryMesh(combined);
     writeCoreGeo(combined);

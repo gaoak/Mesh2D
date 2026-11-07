@@ -1,29 +1,258 @@
-L 形二维混合网格，全部坐标以米为单位。
+# L 形二维混合网格生成说明
 
-运行：bash make.sh
-需要 PATH 中有 gmsh；程序生成 ASCII MSH2 核心网格并与结构化网格合并。
+本算例生成 L 形流体域的二维 Nektar++ 网格：壁面和出入口采用结构化四边形网格，内部区域使用 Gmsh 填充，并通过 Recombine 将三角形合并为四边形。未能合并的三角形保留在最终网格中。
 
-make.sh 编译后依次执行三个阶段：
-1. ./mesh-g --boundary：生成壁面和出入口网格，保存 lshape_boundary_layer.msh，
-   按实际网格拓扑提取核心接口并输出 lshape_core.geo。
-2. gmsh lshape_core.geo -2 -algo del2d -format msh2 -o lshape_core.msh：填充并重组核心区。
-3. ./mesh-g --merge：读取两份 MSH 文件，校验接口，合并网格、指定边界并输出最终 XML。
-两个 mesh-g 阶段可以独立运行；--merge 读取第一阶段保存的网格，不重新生成边界层。
-可运行 bash make.sh output.dat 自定义最终 Tecplot 文件名，XML 文件名仍为 lshape_mesh.xml。
+所有坐标、网格尺寸和厚度均以米为单位。插件只作为流体域的边界，本程序生成的是流体网格。
 
-params.h 中设置网格参数：切向目标尺寸 0.03，核心目标尺寸 0.1。
-壁面首层厚度 0.003，增长率 1.2；findNlayers 根据约 0.01 的目标总厚度决定层数。
-90 度壁面角采用方形网格块，270 度角采用角点内角各 135 度的梯形连接。
-入口、出口各生成 3 列普通网格。Gmsh 核心启用 Blossom Recombine，保留剩余三角形。
+## 1. 几何和代码文件
 
-lshape_boundary_layer.dat：壁面边界层和出入口普通网格。
-lshape_boundary_layer.msh：第一阶段保存的完整结构化网格及拓扑，供合并阶段读取。
-lshape_core.geo / lshape_core.msh：从实际接口节点生成的核心几何及 Gmsh 网格。
-lshape_mesh.dat：合并后的完整 Tecplot 网格，分四边形和三角形两个 zone。
-lshape_mesh.xml：完整二维 Nektar++ 网格，包含边界 composite、DOMAIN 和默认四模态 u,v,p EXPANSIONS。
-lshape_boundaries.csv：边界 ID、名称、原几何边、网格边数量及长度对照。
-log.gmsh：Gmsh 生成和重组日志。
+原始几何为 `/StorageLBM/LShape2D/lshape.geo`，原坐标单位是毫米。转换时保留原文件 1–12 号拐角，去掉 13–30 号共线中间点，将 30 条边合并为 12 条直边，坐标除以 1000 后写入 `edgefunctions.h`。坐标原点保持原位置。
 
-边界 composite：C[0] 外部底边；C[1] 入口；C[2] 出口；C[3] 横臂上边；
-C[4] 外部右边；C[5] 外部顶边；C[6] 外部左边；C[7] 插件的全部五条边。
-C[8] 为所有四边形单元，C[9] 为所有三角形单元，DOMAIN 为 C[8-9]。
+当前程序直接使用 `edgefunctions.h` 中的几何，不会在运行时重新读取原始 GEO 文件。修改几何时应更新头文件中的坐标及相应拓扑。
+
+| 顶点 | x / m | y / m |
+|---|---:|---:|
+| 1 | 0.004 | 0.004 |
+| 2 | 0.812 | 0.004 |
+| 3 | 0.812 | 0.104 |
+| 4 | 0.204 | 0.104 |
+| 5 | 0.204 | 2.208 |
+| 6 | 0.208 | 2.208 |
+| 7 | 0.208 | 0.108 |
+| 8 | 0.812 | 0.108 |
+| 9 | 0.812 | 0.208 |
+| 10 | 0.408 | 0.208 |
+| 11 | 0.408 | 2.308 |
+| 12 | 0.004 | 2.308 |
+
+流体边界按 `1 → 2 → … → 12 → 1` 逆时针排列。插件接到最右侧开口，因此完整流体域只有一条物理边界环。入口为 `2 → 3`，出口为 `8 → 9`，插件表面为 `3 → 4 → 5 → 6 → 7 → 8`。流体面积为 `1.0024 m²`。
+
+| 文件 | 职责 |
+|---|---|
+| `params.h` | 壁面边界层、出入口边界层、切向尺寸、核心尺寸和容差 |
+| `edgefunctions.h` | 12 个几何顶点和 12 条直边函数，位于 `lshape` 命名空间 |
+| `mesh.cpp` | 结构化分块、接口提取、MSH 保存和导入、网格合并、边界分组及输出 |
+| `make.sh` | 编译并依次执行三个生成阶段 |
+| `CAD2D/` | `RectRegion`、`MeshRegion`、`MeshRegions` 和 `findNlayers` 等基础实现 |
+
+边函数采用 `s ∈ [-1,1]` 的参数约定。沿边参数方向的左法向指向流体内部，即切向为 `(tx,ty)` 时，生长方向为 `(-ty,tx)`。
+
+## 2. 运行方式：两次 mesh-g，中间调用 Gmsh
+
+需要 C++11 编译器，以及 PATH 中可用的 `gmsh`。本算例已在本机 Gmsh 2.14.1 上完成生成。
+
+完整运行：
+
+```bash
+bash make.sh
+```
+
+脚本先用 `-DOUTPUTEXP` 编译 `mesh-g`，然后顺序执行：
+
+```bash
+# 第一阶段：生成结构化网格，保存实际网格和核心区几何
+./mesh-g --boundary
+
+# 第二阶段：由 Gmsh 填充并重组核心区
+# Recombine 及其他网格选项已写入 lshape_core.geo
+# 详细日志保存到 log.gmsh
+gmsh lshape_core.geo -2 -algo del2d -format msh2 -o lshape_core.msh -v 4 > log.gmsh 2>&1
+
+# 第三阶段：读取两份 MSH，合并并输出完整 Nektar++ 网格
+./mesh-g --merge
+```
+
+第一阶段将已经生成的结构化网格及拓扑保存为 `lshape_boundary_layer.msh`。第三阶段直接读取这份文件和 `lshape_core.msh`，校验接口后合并。`mesh-g` 内部不再调用 Gmsh。
+
+阶段可以分别运行。例如检查边界层时，在编译完成后只运行 `./mesh-g --boundary`；需要继续时再执行 Gmsh 和 `./mesh-g --merge`。修改 `params.h` 或几何后，运行完整的 `bash make.sh`，使三个阶段使用同一套参数和接口。
+
+可指定完整网格的 Tecplot 文件名：
+
+```bash
+bash make.sh output.dat
+# 或在已有中间网格的情况下：
+./mesh-g --merge output.dat
+```
+
+这只改变最终 DAT 文件名，Nektar++ 文件仍为 `lshape_mesh.xml`。脚本任何一步失败都会停止，Gmsh 失败时会显示 `log.gmsh`。
+
+## 3. 参数及实际边界层厚度
+
+参数统一在 `params.h` 中修改。下表为编写本说明时的数值，后续以头文件为准。
+
+| 参数 | 当前值 | 含义 |
+|---|---:|---|
+| `first_height` | 0.003 | 壁面首层法向厚度 |
+| `target_thickness` | 0.02 | 壁面目标总厚度 |
+| `growth_ratio` | 1.6 | 壁面相邻层厚度增长率 |
+| `tangential_size` | 0.05 | 常规切向目标尺寸 |
+| `max_height` | `tangential_size`，即 0.05 | 壁面单层厚度上限 |
+| `tolerance` | 1e-10 | 几何匹配和点合并容差 |
+| `opening_first_height` | 0.01 | 出入口首层厚度，沿开口法向进入流体域 |
+| `opening_growth_ratio` | 1.6 | 出入口相邻层厚度增长率 |
+| `opening_target_thickness` | 0.1 | 出入口目标总厚度 |
+| `core_size` | 0.06 | Gmsh 核心目标尺寸 |
+
+### 层数和厚度的计算规则
+
+壁面和出入口分别调用 `findNlayers`。第 j 层的厚度和累计距离为：
+
+```text
+h_j = min(h_first * q^(j-1), h_max)
+d_0 = 0
+d_j = h_1 + h_2 + ... + h_j
+N = 使 d_N >= target 的最小层数
+实际总厚度 = d_N
+```
+
+壁面使用 `findNlayers(first_height, growth_ratio, target_thickness, max_height)`。出入口使用 `findNlayers(opening_first_height, opening_growth_ratio, opening_target_thickness, opening_target_thickness)`，即出入口单层厚度上限取其自身的目标总厚度。
+
+程序保留首层厚度和给定增长规律，在累计厚度首次达到目标值时停止。最后一层保持计算得到的厚度，因此实际总厚度可能超过目标值。程序不会把全部层厚重新缩放到目标厚度。
+
+当前计算结果为：
+
+| 区域 | 逐层厚度 / m | 层数 | 目标总厚度 / m | 实际总厚度 / m |
+|---|---|---:|---:|---:|
+| 壁面 | 0.003、0.0048、0.00768、0.012288 | 4 | 0.02 | 0.027768 |
+| 入口、出口 | 0.01、0.016、0.0256、0.04096、0.065536 | 5 | 0.1 | 0.158096 |
+
+壁面与出入口独立使用各自的参数。出入口最后一层 `0.065536 m` 不受壁面的 `max_height=0.05 m` 限制。
+
+## 4. 结构化网格分块策略
+
+### 普通壁面
+
+对每条壁面沿左法向生长，法向节点使用累计距离 `d_j`。常规切向段按 `ceil(可用长度 / tangential_size)` 决定单元数，再均匀分布。网格块通过 `RectRegion::MeshGen(..., eStraightLine)` 生成。
+
+切向尺寸是目标值。90° 角附近使用壁面层厚分布，出入口附近使用出入口层厚分布，短边至少保留一个单元。因此这些位置的尺寸由局部连接要求决定。例如插件顶端 `5 → 6` 宽度仅为 `0.004 m`，当前切向只有一个单元。
+
+### 流体内角 90° 的壁面交点
+
+顶点 1、7、11、12 采用与 square 相同的方形角点网格块。相邻壁面各退让一个实际壁面总厚度，在角点处生成 `N × N` 的直角网格，两个方向均使用同一组壁面累计距离。
+
+当前壁面为 4 层，因此每个方形角点块为 `4 × 4` 个单元。角点块与两侧壁面条带共用节点，避免两条法向条带在角点处重叠。
+
+### 流体内角 270° 的壁面交点
+
+顶点 4、5、6、10 的两侧网格沿 45° 角平分线连接，邻接单元形成梯形。每个几何角点由两侧单元共同覆盖，角点处每个单元内角为 135°。
+
+累计法向距离为 d 时，角平分线节点为：
+
+```text
+p(d) = corner + d * (n_previous + n_next)
+```
+
+两个法向均为单位向量，其和不再归一化。这样节点到两面壁的法向距离都等于 d；沿角平分线到角点的距离为 `sqrt(2) * d`。
+
+### 出入口与相邻壁面的连接
+
+入口、出口均从 `x=0.812 m` 向左生长，使用独立的出入口累计距离。靠近开口的两条相邻壁面，其切向节点同步插入同一组累计距离，然后才对剩余壁面长度按 `tangential_size` 分段。
+
+出入口网格块填充两侧壁面边界层之间的净开口；靠近两端壁面的区域已由壁面条带覆盖。出入口法向层位置为 `x_j = 0.812 - opening_distance[j]`，其侧边直接读取相邻壁面网格的实际节点，保证接口共形。
+
+当前每个开口高度为 `0.1 m`，两侧壁面层各占 `0.027768 m`，净开口高度为 `0.044464 m`。以 `tangential_size=0.05 m` 分段，净开口方向为 1 个单元，向域内为 5 层；结构化网格延伸到 `x=0.653904 m`。
+
+如果两侧壁面层封闭了开口、出入口层占满相邻壁面的可用长度，或 90° 角点退让区重叠，程序会报错停止。调整参数时需结合实际累计厚度检查可用空间。
+
+## 5. 从实际拓扑提取核心区并使用 Gmsh 填充
+
+第一阶段先合并全部结构化块，再根据单元对边的使用次数提取外露边界。此时应有两条闭合环：物理外边界和待填充核心区的接口。物理外边界包围整个流体域，绝对面积更大；取绝对面积较小的环作为核心轮廓，并统一为逆时针方向。
+
+核心几何直接使用接口上的实际节点，不对接口重新均匀采样。相邻接口节点逐一生成独立的 Gmsh `Line`，并设置：
+
+```geo
+// N 为实际接口分段数
+Transfinite Line {1:N} = 2;
+```
+
+每段只保留两个端点，保证 Gmsh 的接口离散与结构化网格完全一致。核心区的主要设置为：
+
+```geo
+Mesh.MshFileVersion = 2.2;
+Mesh.Binary = 0;
+Mesh.ElementOrder = 1;
+Mesh.Algorithm = 5;
+Mesh.CharacteristicLengthMin = coreSize;
+Mesh.CharacteristicLengthMax = coreSize;
+Mesh.CharacteristicLengthExtendFromBoundary = 0;
+Mesh.RecombinationAlgorithm = 1;
+Mesh.Smoothing = 10;
+Recombine Surface {1};
+```
+
+`coreSize` 来自 `params.h` 中的 `core_size`。核心使用 Delaunay 三角剖分及 Blossom 重组。靠近锁定接口和几何转角的位置，单元尺寸由接口及形状约束共同决定，不能要求每个单元都等于核心目标尺寸。
+
+第三阶段导入时传入 `π` 作为四边形最大角阈值，保留 Gmsh 已重组的四边形，再检查实际角点 Jacobian。
+
+## 6. 合并、检查和 Nektar++ 输出
+
+中间网格使用 ASCII MSH2，坐标保存 17 位有效数字，供两次 `mesh-g` 调用之间传递实际节点和拓扑。合并前检查核心接口的节点数、节点坐标以及每一条分段连接，全部吻合后通过 `MeshRegions::AddRegion` 合并节点、公共边和单元。
+
+代码中 `MeshRegion::m_cells` 保存的是单元的边编号，`m_edges` 再保存边的两个顶点编号。修改输出或拓扑处理时应按这层关系恢复单元顶点。
+
+程序会检查结构化四边形及合并后所有单元的角点 Jacobian、正面积、总面积与原始几何的一致性，以及最终只有一条物理边界环。边界分组时，每条边应被一个或两个单元使用，所有外露边必须唯一对应到原几何的一条直边。
+
+Nektar++ 输出依次调用 `outXml` 和 `outCOMPO`。`make.sh` 的 `-DOUTPUTEXP` 会同时写出默认 4 模态的 `u,v,p` 展开。XML 包含 `VERTEX`、`EDGE`、三角形/四边形 `ELEMENT`、`COMPOSITE`、`DOMAIN` 和 `EXPANSIONS`。几何均为直边，`CURVED` 为空。
+
+### 边界 ID
+
+外围 7 条直边分别使用独立 ID，插件全部 5 条边共用 ID 7。编号对应如下，顶点编号沿用第 1 节：
+
+| 边界 ID | Nektar++ Composite | 名称 | 几何边 |
+|---:|---|---|---|
+| 0 | `C[0]` | 外部底边 `outer_bottom` | 1 → 2 |
+| 1 | `C[1]` | 入口 `inlet` | 2 → 3 |
+| 2 | `C[2]` | 出口 `outlet` | 8 → 9 |
+| 3 | `C[3]` | 横臂上边 `outer_arm_top` | 9 → 10 |
+| 4 | `C[4]` | 外部右边 `outer_right` | 10 → 11 |
+| 5 | `C[5]` | 外部顶边 `outer_top` | 11 → 12 |
+| 6 | `C[6]` | 外部左边 `outer_left` | 12 → 1 |
+| 7 | `C[7]` | 插件 `insert` | 3 → 4 → 5 → 6 → 7 → 8 |
+
+当前混合网格中，`C[8]` 包含全部四边形单元，`C[9]` 包含全部三角形单元，`DOMAIN` 为 `C[8-9]`。这些是单元区域分组，区别于 `C[0]` 至 `C[7]` 的边界分组。
+
+边界识别使用实际外露网格边的两个端点，包含角点处非均匀分段，不按解析直边重新等距采样。内部块接口及 Gmsh 核心接口不作为物理边界输出。上述 ID 用于后续求解 session 中配置物理边界条件。
+
+## 7. 输出文件和检查方法
+
+| 文件 | 内容 |
+|---|---|
+| `lshape_boundary_layer.dat` | 第一阶段结构化网格，Tecplot 多个有序 zone，可单独检查壁面、角点和出入口 |
+| `lshape_boundary_layer.msh` | 第一阶段保存的实际网格及拓扑，供合并阶段读取 |
+| `lshape_core.geo` | 从实际接口节点提取的核心区几何及 Gmsh 设置 |
+| `lshape_core.msh` | Gmsh 生成和重组后的核心区网格 |
+| `lshape_mesh.dat` | 完整合并网格，Tecplot 四边形和三角形分别输出 zone |
+| `lshape_mesh.xml` | 完整二维 Nektar++ 网格 |
+| `lshape_boundaries.csv` | 各边界 ID、名称、原几何边、网格边数量及总长度 |
+| `log.gmsh` | Gmsh 生成及重组日志 |
+
+先在 Tecplot 中检查 `lshape_boundary_layer.dat` 的角点连接和出入口层分布，再检查 `lshape_mesh.dat` 的核心区及公共接口。程序输出的负 Jacobian 单元数和孤立点数应为零。
+
+`CheckMesh` 中的 “isolated edges” 表示仅被一个单元使用的边。完整网格中这些边就是物理外边界，不要求数量为零。
+
+可用以下命令检查 XML 语法：
+
+```bash
+xmllint --noout lshape_mesh.xml
+```
+
+## 8. 当前参数下的参考结果
+
+以下统计对应第 3 节参数及本机 Gmsh 2.14.1 的生成结果，后续修改参数或 Gmsh 版本后以实际输出为准。
+
+| 项目 | 数量 |
+|---|---:|
+| 第一阶段结构化块 | 16 |
+| 第一阶段四边形单元 | 1018 |
+| 核心接口节点/分段 | 218 |
+| 核心四边形单元 | 296 |
+| 核心三角形单元 | 6 |
+| 完整网格顶点 | 1461 |
+| 完整网格边 | 2780 |
+| 完整网格四边形单元 | 1314 |
+| 完整网格三角形单元 | 6 |
+| 完整网格单元总数 | 1320 |
+| 物理边界网格边 | 286 |
+| 流体面积 / m² | 1.0024 |
+
+本次生成已检查完整流体域覆盖、无网格重叠或空隙、无悬挂节点、无负 Jacobian，以及所有外露边唯一归属到指定边界 ID。
