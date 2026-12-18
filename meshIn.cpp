@@ -46,10 +46,14 @@ int main(int argc, char *argv[]) {
     cout << "output CAD file" << endl;
     cout << "=======================================" << endl;
   } else {
-    // load gmsh1
     for (auto file : mshfilename) {
       MeshRegions gmshReg("R_gmsh_", 1.E-8);
-      gmshReg.loadFromMsh(file, 115. / 180. * 3.14159);
+      if (gmshReg.loadFromMsh(file, 115. / 180. * 3.14159) != 0) {
+        cerr << "Failed to load " << file
+             << ". Expected ASCII MSH2 or MSH 4.1 with linear triangles or quads."
+             << endl;
+        return 1;
+      }
       cout << "load " << file << endl;
       if (!outFoilRegion.consistancyCheck(gmshReg)) {
         cout << "Error: node mismatch, exit" << endl;

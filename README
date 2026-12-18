@@ -1,2 +1,16 @@
 this branch generates mesh for square domain without a body
 20200710 generate 2D base mesh for 3D extruded and glued mesh.
+
+Gmsh 2.14.1 and 4.15.2
+----------------------
+meshIn and meshOut detect ASCII MSH 2.2 and 4.1 automatically. Use first-order
+triangles and quadrangles. Both make scripts use the gmsh found on PATH.
+
+On this machine, switch from the default 2.14.1 module and check both formats
+on the same mesh with the following commands.
+
+    module switch gmsh/2.14.1 gmsh/4.15.2
+    module load boost/1.74.0
+    cmake -S . -B build
+    cmake --build build
+    bash checks/gmsh-formats.sh
